@@ -151,6 +151,62 @@ def test_solve_rejects_bad_payload(client, sample_state):
     assert "12" in res.get_json()["error"]
 
 
+def shared_send_state():
+    """一条线 L2 给两副耳机送 GTR；Singer 禁听 GTR，Guitarist 名单为空。"""
+    return {
+        "lines": [
+            {"id": "L1", "source": "Vocal", "targets": ["Singer"], "locked": True},
+            {"id": "L2", "source": "GTR", "targets": ["Singer", "Guitarist"]},
+        ],
+        "headphones": [
+            {"id": "Singer", "must": ["Vocal"], "forbid": ["GTR"]},
+            {"id": "Guitarist", "must": [], "forbid": []},
+        ],
+    }
+
+
+def test_consecutive_saves_checked_against_each_other(client):
+    # 第一笔：把 GTR 移出 Singer 的禁听名单 → 受理，L2 不用再关。
+    res1 = client.post("/api/update-rules", json={
+        **shared_send_state(), "headphone_id": "Singer",
+        "must": ["Vocal"], "forbid": [],
+    })
+    assert res1.status_code == 200
+    body1 = res1.get_json()
+    assert body1["accepted"] is True
+    assert body1["solution"]["cut"] == []
+
+    # 第二笔（页面按点击顺序接着提交）：把 GTR 加进 Guitarist 的必听名单。
+    # 用第一笔生效后的名单核对 → 共享线 L2 同时满足两副耳机，受理且不用关线。
+    res2 = client.post("/api/update-rules", json={
+        **body1["state"], "headphone_id": "Guitarist",
+        "must": ["GTR"], "forbid": [],
+    })
+    assert res2.status_code == 200
+    body2 = res2.get_json()
+    assert body2["accepted"] is True
+    assert body2["solution"]["cut"] == []
+    assert all(row["ok"] for row in body2["verification"])
+
+    # 对照：若第二笔仍按第一笔之前的旧名单核对（Singer 仍禁听 GTR），
+    # L2 只能关、Guitarist 的必听 GTR 就断了 → 必须退回。
+    res_stale = client.post("/api/update-rules", json={
+        **shared_send_state(), "headphone_id": "Guitarist",
+        "must": ["GTR"], "forbid": [],
+    })
+    assert res_stale.status_code == 409
+    stale = res_stale.get_json()
+    assert stale["accepted"] is False
+    assert "退回原来的名单" in stale["reason"]
+    returned = {hp["id"]: hp for hp in stale["state"]["headphones"]}
+    assert returned["Guitarist"]["must"] == []       # 沿用上一次的名单
+    assert returned["Singer"]["forbid"] == ["GTR"]
+    assert stale["solution"]["feasible"] is True      # 沿用上一次的方案
+    assert stale["solution"]["cut"] == ["L2"]
+    assert {p["id"] for p in stale["plan"]} == {"L2"}  # 核对表/关线方案照旧
+    assert all(row["ok"] for row in stale["verification"])
+
+
 def test_round_trip_state_shape():
     state = engine.parse_state(app_module.SAMPLE)
     dumped = app_module._serialize_state(state)

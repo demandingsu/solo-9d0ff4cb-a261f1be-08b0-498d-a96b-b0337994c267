@@ -8,8 +8,12 @@ const esc = (value) =>
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   }[ch]));
 
+// state 始终是“服务端认可并生效”的接法；耳机必听/禁听输入框里未提交的
+// 内容是草稿，不写进 state，回复到达时也不被盖掉（见 adoptServerState）。
 let state = null;   // {lines:[{id,source,targets,locked,closed}], headphones:[{id,must,forbid}]}
-let busy = false;
+let busy = false;        // 线路类请求（计算/试关/恢复）在途
+let saveRunning = false; // 名单保存队列正在逐笔提交
+const saveQueue = [];    // 待提交的名单改动，按点击先后排队
 
 /* ------------------------------------------------------------------ model */
 
@@ -58,10 +62,21 @@ function parseNames(text) {
   return String(text ?? "").split(/[,，、]/).map((s) => s.trim()).filter(Boolean);
 }
 
-/* Replace the whole page state with the server's view and re-render.
-   Any local draft is dropped: rejected edits are rolled back this way. */
-function adopt(draft) {
-  state = {
+function sameNames(a, b) {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+function sameLines(a, b) {
+  return a.length === b.length && a.every((ln, i) => {
+    const other = b[i];
+    return ln.id === other.id && ln.source === other.source
+      && ln.locked === other.locked && ln.closed === other.closed
+      && JSON.stringify(ln.targets) === JSON.stringify(other.targets);
+  });
+}
+
+function normalizeState(draft) {
+  return {
     lines: draft.lines.map((ln) => ({
       id: ln.id, source: ln.source, targets: [...ln.targets],
       locked: !!ln.locked, closed: !!ln.closed,
@@ -70,6 +85,11 @@ function adopt(draft) {
       id: hp.id, must: [...hp.must], forbid: [...hp.forbid],
     })),
   };
+}
+
+/* Wholesale replace (sample load): re-renders everything, drafts dropped. */
+function adopt(draft) {
+  state = normalizeState(draft);
   renderLines();
   renderHeadphones();
 }
@@ -100,14 +120,30 @@ function renderLines() {
       </span>
     </li>`).join("");
 
+  // Handlers resolve state.lines[idx] at event time: responses may replace
+  // the state object without re-rendering rows, so closures over the old
+  // line objects would silently go stale.
   list.querySelectorAll(".line-row").forEach((row, idx) => {
-    const ln = state.lines[idx];
-    row.querySelector(".line-id").addEventListener("input", (e) => { ln.id = e.target.value; });
-    row.querySelector(".line-src").addEventListener("input", (e) => { ln.source = e.target.value; });
-    row.querySelector(".line-tgt").addEventListener("input", (e) => { ln.targets = parseNames(e.target.value); });
-    row.querySelector(".line-locked").addEventListener("change", (e) => { ln.locked = e.target.checked; renderLines(); });
+    row.querySelector(".line-id").addEventListener("input", (e) => {
+      const ln = state.lines[idx];
+      if (ln) ln.id = e.target.value;
+    });
+    row.querySelector(".line-src").addEventListener("input", (e) => {
+      const ln = state.lines[idx];
+      if (ln) ln.source = e.target.value;
+    });
+    row.querySelector(".line-tgt").addEventListener("input", (e) => {
+      const ln = state.lines[idx];
+      if (ln) ln.targets = parseNames(e.target.value);
+    });
+    row.querySelector(".line-locked").addEventListener("change", (e) => {
+      const ln = state.lines[idx];
+      if (ln) { ln.locked = e.target.checked; renderLines(); }
+    });
     row.querySelectorAll("[data-act]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        const ln = state.lines[idx];
+        if (!ln) return;
         if (btn.dataset.act === "trial") trialClose(ln.id);
         if (btn.dataset.act === "reopen") reopenLine(ln.id);
         if (btn.dataset.act === "remove") removeLine(ln.id);
@@ -145,17 +181,28 @@ function renderHeadphones() {
       </div>
     </li>`).join("");
 
+  // must/forbid 输入框是未提交的草稿：不按响应重画（见 adoptServerState），
+  // 点“保存名单”时按点击那一刻的内容入队。索引在事件发生时解析，避免
+  // state 被响应整体替换后闭包引用旧对象。
   list.querySelectorAll(".hp-row").forEach((row, idx) => {
-    const hp = state.headphones[idx];
-    row.querySelector(".hp-id").addEventListener("input", (e) => { hp.id = e.target.value; });
-    // must/forbid are drafts until “保存名单” is pressed, so a rejected edit
-    // can be rolled back by re-rendering the server's unchanged state.
+    const mustInput = row.querySelector(".hp-must");
+    const forbidInput = row.querySelector(".hp-forbid");
+    row.querySelector(".hp-id").addEventListener("input", (e) => {
+      const hp = state.headphones[idx];
+      if (hp) hp.id = e.target.value;
+    });
     row.querySelector('[data-act="save"]').addEventListener("click", () => {
-      saveRules(hp.id, parseNames(row.querySelector(".hp-must").value),
-                parseNames(row.querySelector(".hp-forbid").value));
+      const hp = state.headphones[idx];
+      if (!hp) return;
+      enqueueSave({
+        hpId: hp.id,
+        must: parseNames(mustInput.value),
+        forbid: parseNames(forbidInput.value),
+        row, mustInput, forbidInput,
+      });
     });
     row.querySelector('[data-act="remove-hp"]').addEventListener("click", () => {
-      state.headphones = state.headphones.filter((h) => h !== hp);
+      state.headphones = state.headphones.filter((_, i) => i !== idx);
       renderHeadphones();
       refresh();
     });
@@ -252,9 +299,34 @@ async function postJSON(url, body) {
   return { status: res.status, data };
 }
 
-function adoptServerState(data) {
+/* 用服务端认可的接法更新 state，但不整体重画：
+   - 线路没变化就不重画线路行（保住正在编辑的线路输入）；
+   - 耳机没增删/改名就不重画耳机行（保住其他耳机未提交的草稿）；
+   - 刚保存的那副耳机（job）只同步“点击后没再动过”的输入框：
+     受理则显示新名单，退回则回到上一次的名单；点击后又重填的内容保留。 */
+function adoptServerState(data, job) {
   if (!data || !data.state) return;
-  adopt(data.state);
+  const next = normalizeState(data.state);
+  const linesChanged = !state || !sameLines(state.lines, next.lines);
+  const hpSetChanged = !state
+    || state.headphones.length !== next.headphones.length
+    || next.headphones.some((hp, i) => hp.id !== state.headphones[i].id);
+  state = next;
+  if (linesChanged) renderLines();
+  if (hpSetChanged) renderHeadphones();
+  else if (job) syncJobRow(job);
+}
+
+function syncJobRow(job) {
+  if (!job.row.isConnected) return;
+  const hp = state.headphones.find((h) => h.id === job.hpId);
+  if (!hp) return;
+  if (sameNames(parseNames(job.mustInput.value), job.must)) {
+    job.mustInput.value = hp.must.join("、");
+  }
+  if (sameNames(parseNames(job.forbidInput.value), job.forbid)) {
+    job.forbidInput.value = hp.forbid.join("、");
+  }
 }
 
 function showError(data) {
@@ -266,7 +338,7 @@ function showError(data) {
 /* --------------------------------------------------------------- actions */
 
 async function refresh() {
-  if (busy || !state) return;
+  if (busy || saveRunning || !state) return;
   busy = true;
   setStatus("正在计算最少关线方案…", "work");
   try {
@@ -277,16 +349,17 @@ async function refresh() {
     setStatus(data.solution.feasible
       ? "已排出最少关线方案。"
       : "排不出方案，请调整接法或名单。",
-      data.solution.feasible ? "ok" : "bad");
+    data.solution.feasible ? "ok" : "bad");
   } catch {
     setStatus("网络错误，无法计算。", "bad");
   } finally {
     busy = false;
+    pumpSaves();
   }
 }
 
 async function trialClose(lineId) {
-  if (busy || !state) return;
+  if (busy || saveRunning || !state) return;
   busy = true;
   setStatus(`正在试关 ${lineId}…`, "work");
   try {
@@ -308,22 +381,55 @@ async function trialClose(lineId) {
     setStatus("网络错误，试关未生效。", "bad");
   } finally {
     busy = false;
+    pumpSaves();
   }
 }
 
-async function saveRules(hpId, must, forbid) {
-  if (busy || !state) return;
-  busy = true;
-  setStatus(`正在核对「${hpId}」的名单…`, "work");
+/* 保存名单：点击即入队，不会因为上一笔没回而丢掉。队列按点击顺序逐笔
+   提交，每一笔都等上一笔回复生效后再发，因此后一笔总是用前一笔处理完
+   后生效的名单去核对；每笔只带点击那一刻那副耳机的必听/禁听名单。 */
+function enqueueSave(job) {
+  saveQueue.push(job);
+  const ahead = saveQueue.length - 1 + (saveRunning ? 1 : 0);
+  if (ahead > 0 || busy) {
+    setStatus(
+      `已记下「${job.hpId}」的名单改动，按点击顺序排在前一笔之后提交。`,
+      "work");
+  }
+  pumpSaves();
+}
+
+function pumpSaves() {
+  if (saveRunning || busy || !state) return;
+  saveRunning = true;
+  (async () => {
+    try {
+      while (saveQueue.length && !busy) {
+        const job = saveQueue.shift();
+        await runSave(job);
+      }
+    } finally {
+      saveRunning = false;
+      if (saveQueue.length) pumpSaves();
+    }
+  })();
+}
+
+async function runSave(job) {
+  const rest = saveQueue.length;
+  setStatus(
+    `正在核对「${job.hpId}」的名单…${rest ? `（之后还有 ${rest} 笔）` : ""}`,
+    "work");
   try {
     const { status, data } = await postJSON("/api/update-rules",
-      bodyFor({ headphone_id: hpId, must, forbid }));
+      bodyFor({ headphone_id: job.hpId, must: job.must, forbid: job.forbid }));
     if (status === 200) {
-      adoptServerState(data);
+      adoptServerState(data, job);
       renderResult(data);
       setStatus(data.reason || "名单已更新。", "ok");
     } else if (status === 409 && data && data.state) {
-      adoptServerState(data);
+      // 退回：服务端原样返回上一次的接法、方案与核对表，页面沿用。
+      adoptServerState(data, job);
       renderResult(data);
       setStatus(data.reason || "名单改动未受理，已退回原名单。", "bad");
     } else {
@@ -331,13 +437,11 @@ async function saveRules(hpId, must, forbid) {
     }
   } catch {
     setStatus("网络错误，名单未改动。", "bad");
-  } finally {
-    busy = false;
   }
 }
 
 async function reopenLine(lineId) {
-  if (busy || !state) return;
+  if (busy || saveRunning || !state) return;
   const line = state.lines.find((ln) => ln.id === lineId);
   if (!line) return;
   line.closed = false;
@@ -352,11 +456,12 @@ async function reopenLine(lineId) {
     setStatus(data.solution.feasible
       ? `线路 ${lineId} 已恢复，方案已重算。`
       : `线路 ${lineId} 已恢复，但当前无法隔离。`,
-      data.solution.feasible ? "ok" : "bad");
+    data.solution.feasible ? "ok" : "bad");
   } catch {
     setStatus("网络错误，恢复未生效。", "bad");
   } finally {
     busy = false;
+    pumpSaves();
   }
 }
 
@@ -384,12 +489,14 @@ function addHeadphone() {
 /* --------------------------------------------------------------- startup */
 
 async function loadSample() {
+  if (busy || saveRunning) return;
+  saveQueue.length = 0;
   busy = true;
   setStatus("正在载入示例接法…", "work");
   try {
     const res = await fetch("/api/sample");
     const data = await res.json();
-    adoptServerState(data);
+    if (data && data.state) adopt(data.state);
   } catch {
     setStatus("示例接法载入失败。", "bad");
   } finally {
@@ -399,6 +506,8 @@ async function loadSample() {
 }
 
 function clearAll() {
+  if (busy || saveRunning) return;
+  saveQueue.length = 0;
   state = {
     lines: [{ id: "L1", source: "", targets: [], locked: false, closed: false }],
     headphones: [{ id: "HP1", must: [], forbid: [] }],

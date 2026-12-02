@@ -1,0 +1,13 @@
+services:
+  studioguard:
+    build: .
+    image: studioguard:local
+    container_name: studioguard
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true

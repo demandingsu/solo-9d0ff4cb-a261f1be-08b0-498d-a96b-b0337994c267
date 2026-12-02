@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>StudioGuard · 录音棚串音隔离演练</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body>
+<div class="app">
+  <header>
+    <div>
+      <h1>StudioGuard</h1>
+      <p class="sub">录音棚串音隔离演练 — 关最少的线切断串音，保住所有必听话筒</p>
+    </div>
+    <div class="meta" id="meta">最多 {{ max_lines }} 条送声线路</div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <div class="panel-head">
+        <h2>1. 送声线路</h2>
+        <span class="hint">有向送声 · 勾“不能关”的线绝不会被切断</span>
+      </div>
+      <ul class="lines" id="line-list"></ul>
+      <button class="btn ghost" type="button" id="add-line">+ 添加线路</button>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>2. 耳返名单</h2>
+        <span class="hint">每副耳机填必听与禁听的话筒（逗号分隔）</span>
+      </div>
+      <ul class="headphones" id="hp-list"></ul>
+    </section>
+
+    <section class="panel full">
+      <div class="panel-head">
+        <h2>3. 隔离方案</h2>
+        <span class="hint">最少关线数的方案，关线后每副耳机都只剩必听话筒</span>
+      </div>
+      <div class="toolbar">
+        <button class="btn primary" type="button" id="run">计算隔离方案</button>
+        <span id="status" class="status"></span>
+      </div>
+      <div id="result" class="result" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <footer>
+    <span>练习页 · 数据只保存在本页内存</span>
+  </footer>
+</div>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
